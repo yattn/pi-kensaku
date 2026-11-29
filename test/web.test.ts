@@ -90,6 +90,23 @@ test("applies the search count and complete output budget", async () => {
   assert.doesNotMatch(output, /example.org\/5/);
 });
 
+test("keeps useful excerpts from long single-paragraph search results within the output limit", async () => {
+  const english = "Pi delegates MCP transport and authentication to the host. ";
+  const japanese = "検索結果の出典を確認できます。🙂";
+  const hits = [
+    exaHit("https://example.org/en", english.repeat(500)),
+    exaHit("https://example.org/ja", japanese.repeat(500)),
+  ];
+  const result = await createWebTools().execute(query, async (name) => response(name, wrap(hits.join("\n\n---\n\n"))));
+  const output = textOf(result.content);
+  assert.equal(result.isError, false);
+  assert.ok(output.includes(english.trim()));
+  assert.ok(output.includes(japanese));
+  assert.match(output, /Some results or text omitted/);
+  assert.ok(output.length <= 4000);
+  assert.ok(output.isWellFormed());
+});
+
 test("focused fetch favors relevant paragraphs and keeps fenced code, tables, and inline links intact", async (t) => {
   const fence = "```sh\npermission 1\n\npermission 2\n```";
   const table = "| Permission | Role |\n| --- | --- |\n| Read | User |";
@@ -114,6 +131,23 @@ test("preserves a fitting table and falls back to JSON text only when structured
   const result = await createWebTools().execute({ kind: "fetch", url: "https://example.org/", provider: "parallel" }, async (name) => response(name, reply));
   assert.equal(result.isError, false);
   assert.ok(textOf(result.content).includes(table));
+});
+
+test("does not return a partial fence or table when it is the only fetched block", async () => {
+  const bodies = [
+    "```sh\n" + "code inside fence\n".repeat(100) + "```",
+    "| Table header | Value |\n| --- | --- |\n" + "| Table row | Value |\n".repeat(100),
+  ];
+  const web = createWebTools();
+  for (const body of bodies) {
+    const raw = wrap(`# Page\nURL: https://example.org/page\n\n${body}`);
+    const result = await web.execute({ kind: "fetch", url: "https://example.org/page", maxChars: 350 }, async (name) => response(name, raw));
+    const output = textOf(result.content);
+    assert.equal(result.isError, false);
+    assert.doesNotMatch(output, /```|code inside fence|Table header|Table row/);
+    assert.match(output, /Some results or text omitted/);
+    assert.ok(output.length <= 350);
+  }
 });
 
 test("distinguishes empty results, malformed responses, MCP errors, and transport exceptions", async (t) => {
@@ -158,6 +192,22 @@ test("reports partial success and both failures; does not fall back from a rejec
   assert.match(textOf(rejected.content), /MCP tool call rejected by Pi/);
 });
 
+test("warns that Exa text may not match the objective after a focused Parallel fetch fails", async (t) => {
+  const { call, names } = mockCalls(t, async (name) => name === toolName("parallel", "fetch")
+    ? response(name, undefined, "MCP HTTP request failed with status 503")
+    : response(name, exaFetch));
+  const request = { kind: "fetch", url: "https://example.org/page", objective: "Find supported versions" } as const;
+  const result = await createWebTools().execute(request, call);
+  assert.deepEqual(names(), [toolName("parallel", "fetch"), toolName("exa", "fetch")]);
+  assert.deepEqual(call.mock.calls[0].arguments[1], { urls: [request.url], objective: request.objective, full_content: false });
+  assert.deepEqual(call.mock.calls[1].arguments[1], { urls: [request.url], maxCharacters: 6000 });
+  assert.equal(result.isError, false);
+  const output = textOf(result.content);
+  assert.match(output, /parallel: MCP request failed \(HTTP 503\)/);
+  assert.match(output, /exa: .*may not match the objective/);
+  assert.match(output, /Remote page content/);
+});
+
 test("HTTP 429 blocks retries in the same task and a surfaced Retry-After extends the block", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-29T12:00:00Z") });
   const web = createWebTools();
@@ -182,6 +232,19 @@ test("a keyless Exa rate-limit notice suppresses same-task calls without persist
   web.startTask();
   await web.execute(request, call);
   assert.equal(names().length, 2);
+});
+
+test("a provider-side timeout before the deadline falls back without resetting the deadline", async (t) => {
+  const { call, names } = mockCalls(t, async (name) => name === toolName("exa", "search")
+    ? response(name, undefined, "MCP request timed out after 1000ms")
+    : response(name, wrap(JSON.stringify({ results: [{ url: "https://example.org/ok", excerpts: ["Parallel result"] }] }))));
+  const result = await createWebTools().execute(query, call);
+  assert.deepEqual(names(), [toolName("exa", "search"), toolName("parallel", "search")]);
+  const firstSignal = call.mock.calls[0].arguments[2]?.signal;
+  assert.ok(firstSignal && !firstSignal.aborted);
+  assert.equal(call.mock.calls[1].arguments[2]?.signal, firstSignal);
+  assert.equal(result.isError, false);
+  assert.match(textOf(result.content), /Sources: parallel[\s\S]*exa: timed out[\s\S]*Parallel result/);
 });
 
 test("one deadline signals cancellation and prevents starting a fallback after it expires", async (t) => {

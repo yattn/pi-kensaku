@@ -105,9 +105,14 @@ export function createWebTools() {
       const results = request.provider === "all" ? await Promise.all(providers.map(attempt)) : [await attempt(providers[0])];
       const first = results[0];
       if (request.provider !== "all" && providers.length > 1 && "error" in first && !first.stop && !deadline.aborted) {
-        results.push(await attempt(providers[1]));
+        const fallback = await attempt(providers[1]);
+        if (request.kind === "fetch" && request.objective && fallback.provider === "exa" && "pages" in fallback) {
+          const warning = "may not match the objective";
+          fallback.note = fallback.note ? `${fallback.note}; ${warning}` : warning;
+        }
+        results.push(fallback);
       }
-      return render(results, limit, maxChars, request.kind === "fetch" ? request.objective : undefined);
+      return render(results, limit, maxChars, request.kind, request.objective);
     },
   };
 }
