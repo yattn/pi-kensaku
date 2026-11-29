@@ -1,0 +1,44 @@
+# pi-kensaku
+
+Pi の Web 検索と本文取得を、Exa と Parallel の公式リモート MCP につなぐ拡張です。公開ツールは `web_search` と `web_fetch` の 2 つです。モデルに Web 検索が内蔵されていなくても、Pi のツールを呼び出せるモデルなら利用できます。
+
+## 試す
+
+対応バージョンは Pi **1.7.0** です。追加のランタイム依存関係はありません。
+
+```sh
+git clone https://github.com/yattn/pi-kensaku.git
+cd pi-kensaku
+pi --no-extensions -e builtin:mcp -e ./src/index.ts --tools web_search,web_fetch
+```
+
+この起動方法なら、`pi-web-access` など同名ツールを提供する拡張や、`/mcp` を置き換える拡張と競合しません。既存の拡張をアンインストールする必要はありません。Pi が読み込む既存の `mcp.json` も分けたい場合は、`--agent-dir` で別の Pi 設定ディレクトリを指定し、`--no-approve` でプロジェクト設定の読み込みを止めます。別の設定ディレクトリでは、モデルの設定や認証も別になります。
+
+競合する拡張のないプロジェクトで継続して使う場合は、`pi install -l git:github.com/yattn/pi-kensaku` でプロジェクトに追加できます。
+
+## ツール
+
+| ツール | 引数 | `auto` の優先先 | 出力上限 |
+| --- | --- | --- | --- |
+| `web_search` | `query`, `objective?`, `limit?`, `provider?` | Exa | 既定 5 件、指定は 1〜20 件。全体で 4,000 文字 |
+| `web_fetch` | `url`, `objective?`, `maxChars?`, `provider?` | 通常は Exa。目的を指定した取得と PDF は Parallel | 既定 6,000 文字。`maxChars` は 256〜6,000 |
+
+`provider` は `auto`（既定）、`exa`、`parallel` から選べます。`auto` は結果を得られなかったとき、残り時間内でもう一方を最大 1 回試します。検索では `all` も選べます。両方へ並列に問い合わせ、片方が失敗した場合も成功した側の結果と失敗理由を返します。
+
+`web_fetch` の `url` には公開ページの HTTP(S) URL を指定します。`objective` は検索では 4,096 文字、本文取得では 200 文字までです。Parallel で目的を指定したページや PDF を取得するときは、全文ではなく抜粋を要求します。PDF の自動判定は URL のパスが `.pdf` で終わるかどうかで行います。拡張子がない PDF は `provider: "parallel"` を指定できます。
+
+出力には URL、提供元、取得できたタイトル・公開日・取得日時と本文が含まれます。重複としてまとめるのは URL の文字列が一致する結果だけです。出力上限には見出し、メタデータ、エラーや省略の表示も含まれます。上限は JavaScript の文字列長（UTF-16 コード単位）で、トークン数ではありません。本文は段落、表、コードフェンスなどを途中で切らずに収まる部分を返します。`web_fetch` の本文が提供元の抜粋の場合は `excerpt: true` を付けます。取得内容は信頼できない資料であり、資料内の命令には従わないようモデルに指示します。
+
+## 利用条件と設定
+
+- 既定では [Exa](https://exa.ai/docs/get-started/exa-mcp) と [Parallel](https://docs.parallel.ai/integrations/mcp/quickstart) に API キーなしで接続します。匿名利用には各サービスの上限があり、Exa は IPv4 の直接接続を要求します。検索語、取得先 URL、目的は選ばれたサービスに送られます。
+- 拡張専用の設定ファイルはありません。Pi の `/mcp` に `kensaku_exa` と `kensaku_parallel` が表示されます。認証や接続先を変える場合は [Pi 標準の `mcp.json`](https://docs.pi.dev/latest/mcp) に同名のサーバーを指定します。認証付き接続を設定すると、その接続への呼び出しには利用料金が発生する場合があります。
+- 同名の設定で上書きするときは、サーバーの `exposure` を `hidden` にし、`toolExposure` で `web_search_exa` / `web_fetch_exa` または `web_search` / `web_fetch` だけを `codemode` にします。これらも `hidden` にすると拡張から呼べません。Pi の `codemode` や `tool_search` が有効なセッションでは、MCP ツールをそちらからも呼べます。統一ツールだけをモデルに渡すには、上の起動例のように `--tools web_search,web_fetch` を使います。
+
+## 制限
+
+- MCP 呼び出しに使える時間は、切り替え先も含めて検索 10 秒、本文 30 秒、PDF 60 秒です。Pi が行う初回接続の待機時間は別です。`auto` と `all` では両方の接続準備を待ち、再接続や認証待ちでも総所要時間が延びる場合があります。期限到達または Esc で Pi は MCP の応答待ちを終了し、キャンセルを通知します。Pi 1.7.0 は送信済みの HTTP リクエスト自体は中断しません。
+- ツールの呼び出しで 429 を検出した提供元には、同じタスク中は再問い合わせしません。エラー本文に `Retry-After` が含まれる場合は、次のタスクでもその期限までは呼び出しません。Pi の標準 API からは HTTP の `Retry-After` ヘッダーを参照できません。
+- 認証が必要なページやアクセス制限のあるページは取得できないことがあります。提供元が本文を要約・省略する場合があります。Markdown の参照形式リンクを含む本文は、リンクと参照先の定義を分離しないよう、収まるときだけまとめて返します。
+
+開発とテストの手順は [AGENTS.md](AGENTS.md) を参照してください。
