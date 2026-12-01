@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { JsonObject } from "@earendil-works/pi-ai";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { textOf, toolName } from "../src/providers.ts";
-import { createWebTools } from "../src/web.ts";
+import { createWebTools, type WebDetails } from "../src/web.ts";
 
 type Execute = ExtensionToolContext["executeTool"];
 
@@ -88,6 +88,8 @@ test("applies the search count and complete output budget", async () => {
   assert.ok(output.length <= 4000);
   assert.match(output, /Some results or text omitted/);
   assert.doesNotMatch(output, /example.org\/5/);
+  assert.equal(result.details.count, 5);
+  assert.equal(result.details.omitted, true);
 });
 
 test("keeps useful excerpts from long single-paragraph search results within the output limit", async () => {
@@ -208,6 +210,25 @@ test("warns that Exa text may not match the objective after a focused Parallel f
   assert.match(output, /Remote page content/);
 });
 
+test("reports a 429 fallback in display details without forwarding raw errors or progress text", async () => {
+  const updates: WebDetails[] = [];
+  const result = await createWebTools().execute(query, async (name) => name === toolName("exa", "search")
+    ? response(name, undefined, "MCP HTTP request failed with status 429\nAuthorization: Bearer secret")
+    : response(name, { structuredContent: { results: [{ url: "https://example.org/", excerpts: ["Search excerpt"] }] } }),
+  undefined, { onUpdate: ({ content, details }) => {
+    assert.deepEqual(content, []);
+    updates.push(details);
+  } });
+  assert.deepEqual(updates, [
+    { running: ["exa"] },
+    { running: ["parallel"], after: "exa: rate limited (429; skipped for this task)" },
+  ]);
+  assert.equal(result.details.count, 1);
+  assert.equal(result.details.omitted, false);
+  assert.doesNotMatch(JSON.stringify(result.details), /secret|Search excerpt|https:/);
+  assert.doesNotMatch(textOf(result.content), /secret|Trying/);
+});
+
 test("HTTP 429 blocks retries in the same task and a surfaced Retry-After extends the block", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-29T12:00:00Z") });
   const web = createWebTools();
@@ -256,7 +277,7 @@ test("one deadline signals cancellation and prevents starting a fallback after i
     return response(name, undefined, "MCP request aborted");
   });
   const start = performance.now();
-  const result = await createWebTools().execute(query, call, undefined, 50);
+  const result = await createWebTools().execute(query, call, undefined, { timeoutMs: 50 });
   assert.ok(aborted);
   assert.ok(performance.now() - start < 1000);
   assert.equal(result.isError, true);

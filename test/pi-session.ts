@@ -4,11 +4,12 @@ import { join, resolve } from "node:path";
 import type { TestContext } from "node:test";
 import { fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import {
-  type AgentSession, createAgentSession, createMcpExtension, DefaultResourceLoader, type ExtensionFactory,
+  type AgentSession, createAgentSession, type CreateAgentSessionOptions, createMcpExtension, DefaultResourceLoader, type ExtensionFactory,
   type McpTransportFactory, ModelRuntime, SessionManager, SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
-export async function piSession(t: TestContext, createTransport?: McpTransportFactory, inspect?: ExtensionFactory) {
+export async function piSession(t: TestContext, createTransport?: McpTransportFactory, inspect?: ExtensionFactory,
+  selection: Pick<CreateAgentSessionOptions, "tools" | "excludeTools"> = { tools: ["web_search", "web_fetch"] }) {
   const cwd = mkdtempSync(resolve(".kensaku-test-"));
   const agentDir = join(cwd, "agent");
   const tempVar = process.platform === "win32" ? "TEMP" : "TMPDIR";
@@ -45,7 +46,7 @@ export async function piSession(t: TestContext, createTransport?: McpTransportFa
   await resourceLoader.reload();
   const created = await createAgentSession({
     cwd, agentDir, settingsManager, modelRuntime, resourceLoader, model: faux.getModel(),
-    sessionManager: SessionManager.inMemory(cwd), tools: ["web_search", "web_fetch"],
+    sessionManager: SessionManager.inMemory(cwd), ...selection,
   });
   session = created.session;
   assert.deepEqual(created.extensionsResult.errors, []);
