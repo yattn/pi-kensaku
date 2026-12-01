@@ -1,4 +1,4 @@
-import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { AgentToolUpdateCallback, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { render } from "./output.ts";
 import { httpUrl, normalize, type Normalized, PROVIDERS, type Provider, record, textOf, toolName } from "./providers.ts";
 
@@ -11,6 +11,7 @@ export type SearchInput = { query: string; objective?: string; limit?: number; p
 export type FetchInput = { url: string; objective?: string; maxChars?: number; provider?: Selection };
 type Request = (SearchInput & { kind: "search" }) | (FetchInput & { kind: "fetch" });
 type Attempt = Normalized & { provider: Provider; stop?: boolean };
+export type WebDetails = ReturnType<typeof render>["details"] | { running: readonly Provider[]; after?: string };
 
 function pdf(request: Request) {
   return request.kind === "fetch" && httpUrl(request.url)?.pathname.toLowerCase().endsWith(".pdf");
@@ -59,7 +60,8 @@ export function createWebTools() {
 
   return {
     startTask() { task++; },
-    async execute(request: Request, executeTool: ExtensionToolContext["executeTool"], signal?: AbortSignal, timeoutMs?: number) {
+    async execute(request: Request, executeTool: ExtensionToolContext["executeTool"], signal?: AbortSignal,
+      { timeoutMs, onUpdate }: { timeoutMs?: number; onUpdate?: AgentToolUpdateCallback<WebDetails> } = {}) {
       request = { ...request, objective: request.objective?.trim() || undefined };
       if (request.kind === "search" && !request.query.trim()) throw new Error("A non-blank search query is required.");
       if (request.kind === "fetch" && !httpUrl(request.url)) throw new Error("A public HTTP(S) URL without credentials is required.");
@@ -102,9 +104,12 @@ export function createWebTools() {
         return { provider, ...normalize(raw, provider, request.kind, excerpts(request)) };
       };
 
-      const results = request.provider === "all" ? await Promise.all(providers.map(attempt)) : [await attempt(providers[0])];
+      const all = request.provider === "all";
+      onUpdate?.({ content: [], details: { running: all ? providers : [providers[0]] } });
+      const results = all ? await Promise.all(providers.map(attempt)) : [await attempt(providers[0])];
       const first = results[0];
-      if (request.provider !== "all" && providers.length > 1 && "error" in first && !first.stop && !deadline.aborted) {
+      if (!all && providers.length > 1 && "error" in first && !first.stop && !deadline.aborted) {
+        onUpdate?.({ content: [], details: { running: [providers[1]], after: `${first.provider}: ${first.error}` } });
         const fallback = await attempt(providers[1]);
         if (request.kind === "fetch" && request.objective && fallback.provider === "exa" && "pages" in fallback) {
           const warning = "may not match the objective";

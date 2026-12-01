@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { JsonObject } from "@earendil-works/pi-ai";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { textOf, toolName } from "../src/providers.ts";
-import { createWebTools } from "../src/web.ts";
+import { createWebTools, type WebDetails } from "../src/web.ts";
 
 type Execute = ExtensionToolContext["executeTool"];
 
@@ -88,6 +88,24 @@ test("applies the search count and complete output budget", async () => {
   assert.ok(output.length <= 4000);
   assert.match(output, /Some results or text omitted/);
   assert.doesNotMatch(output, /example.org\/5/);
+  assert.equal(result.details.count, 5);
+  assert.equal(result.details.omitted, true);
+});
+
+test("reports failure when no search results fit, without retrying a successful provider response", async (t) => {
+  const raw = { structuredContent: { results: [
+    { url: "https://example.org/page", title: "Long title ".repeat(500), highlights: ["Search excerpt"] },
+  ] } };
+  const { call, names } = mockCalls(t, async (name) => response(name, raw));
+  const result = await createWebTools().execute(query, call);
+  const output = textOf(result.content);
+  assert.deepEqual(names(), [toolName("exa", "search")]);
+  assert.equal(result.isError, true);
+  assert.equal(result.details.count, 0);
+  assert.equal(result.details.omitted, true);
+  assert.match(output, /Sources: exa[\s\S]*No search results fit/);
+  assert.doesNotMatch(output, /"url":|Search excerpt/);
+  assert.ok(output.length <= 4000);
 });
 
 test("keeps useful excerpts from long single-paragraph search results within the output limit", async () => {
@@ -120,6 +138,7 @@ test("focused fetch favors relevant paragraphs and keeps fenced code, tables, an
   assert.deepEqual(call.mock.calls[0].arguments.slice(0, 2), [toolName("parallel", "fetch"), {
     urls: ["https://example.org/roles"], objective: "Permission policy", full_content: false,
   }]);
+  assert.equal(result.isError, false);
   for (const value of [fence, link, "Permission policy: read-only.", "Some results or text omitted"]) assert.ok(output.includes(value), value);
   assert.doesNotMatch(output, /Unrelated fluff|Full body|\| Permission|missing closing fence/);
   assert.ok(output.length <= 350);
@@ -133,20 +152,22 @@ test("preserves a fitting table and falls back to JSON text only when structured
   assert.ok(textOf(result.content).includes(table));
 });
 
-test("does not return a partial fence or table when it is the only fetched block", async () => {
+test("reports missing page text instead of returning a partial fence or table", async () => {
   const bodies = [
     "```sh\n" + "code inside fence\n".repeat(100) + "```",
     "| Table header | Value |\n| --- | --- |\n" + "| Table row | Value |\n".repeat(100),
   ];
   const web = createWebTools();
   for (const body of bodies) {
-    const raw = wrap(`# Page\nURL: https://example.org/page\n\n${body}`);
-    const result = await web.execute({ kind: "fetch", url: "https://example.org/page", maxChars: 350 }, async (name) => response(name, raw));
+    const raw = wrap(`# ${"Long title ".repeat(8).trimEnd()}\nURL: https://example.org/page\n\n${body}`);
+    const result = await web.execute({ kind: "fetch", url: "https://example.org/page", maxChars: 256 }, async (name) => response(name, raw));
     const output = textOf(result.content);
-    assert.equal(result.isError, false);
+    assert.equal(result.isError, true);
+    assert.equal(result.details.omitted, true);
+    assert.match(output, /Sources: exa[\s\S]*"url":"https:\/\/example.org\/page"/);
+    assert.match(output, /No page text returned/);
     assert.doesNotMatch(output, /```|code inside fence|Table header|Table row/);
-    assert.match(output, /Some results or text omitted/);
-    assert.ok(output.length <= 350);
+    assert.ok(output.length <= 256);
   }
 });
 
@@ -208,6 +229,25 @@ test("warns that Exa text may not match the objective after a focused Parallel f
   assert.match(output, /Remote page content/);
 });
 
+test("reports a 429 fallback in display details without forwarding raw errors or progress text", async () => {
+  const updates: WebDetails[] = [];
+  const result = await createWebTools().execute(query, async (name) => name === toolName("exa", "search")
+    ? response(name, undefined, "MCP HTTP request failed with status 429\nAuthorization: Bearer secret")
+    : response(name, { structuredContent: { results: [{ url: "https://example.org/", excerpts: ["Search excerpt"] }] } }),
+  undefined, { onUpdate: ({ content, details }) => {
+    assert.deepEqual(content, []);
+    updates.push(details);
+  } });
+  assert.deepEqual(updates, [
+    { running: ["exa"] },
+    { running: ["parallel"], after: "exa: rate limited (429; skipped for this task)" },
+  ]);
+  assert.equal(result.details.count, 1);
+  assert.equal(result.details.omitted, false);
+  assert.doesNotMatch(JSON.stringify(result.details), /secret|Search excerpt|https:/);
+  assert.doesNotMatch(textOf(result.content), /secret|Trying/);
+});
+
 test("HTTP 429 blocks retries in the same task and a surfaced Retry-After extends the block", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-29T12:00:00Z") });
   const web = createWebTools();
@@ -256,7 +296,7 @@ test("one deadline signals cancellation and prevents starting a fallback after i
     return response(name, undefined, "MCP request aborted");
   });
   const start = performance.now();
-  const result = await createWebTools().execute(query, call, undefined, 50);
+  const result = await createWebTools().execute(query, call, undefined, { timeoutMs: 50 });
   assert.ok(aborted);
   assert.ok(performance.now() - start < 1000);
   assert.equal(result.isError, true);
