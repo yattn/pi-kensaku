@@ -87,7 +87,9 @@ export function render(attempts: Attempt[], limit: number, maxChars: number, kin
     if (error || note) lines.push(`${provider}: ${error ?? note}`);
   }
   const header = lines.join("\n");
-  let budget = maxChars - header.length - OMITTED.length;
+  const emptyMessage = kind === "search" ? "No search results fit." : "No page text returned.";
+  const emptyFooter = `${SEPARATOR}[${emptyMessage}]`;
+  let budget = maxChars - header.length - Math.max(OMITTED.length, emptyFooter.length);
   const pages = uniquePages(attempts);
   let omitted = pages.length > limit;
   const rows = [];
@@ -103,14 +105,18 @@ export function render(attempts: Attempt[], limit: number, maxChars: number, kin
 
   const terms = kind === "fetch" && objective ? [...new Set([...WORDS.segment(objective.toLowerCase())]
     .filter(({ isWordLike }) => isWordLike).map(({ segment }) => segment))] : [];
+  let hasBody = false;
   const output = rows.map(({ prefix, body }, i) => {
     const fitted = fitBody(body, Math.floor(budget / (rows.length - i)) - SEPARATOR.length, terms, kind);
     omitted ||= fitted.omitted;
     if (!fitted.text) return prefix;
+    hasBody = true;
     const suffix = SEPARATOR + fitted.text;
     budget -= suffix.length;
     return prefix + suffix;
   });
-  const text = header + output.join("") + (omitted ? OMITTED : "");
-  return { content: [{ type: "text" as const, text }], details: { outcomes, count: rows.length, omitted }, isError: sources.length === 0 };
+  const usable = kind === "search" ? rows.length > 0 : hasBody;
+  const outputProblem = !usable && sources.length > 0 ? emptyMessage : undefined;
+  const text = header + output.join("") + (outputProblem ? emptyFooter : omitted ? OMITTED : "");
+  return { content: [{ type: "text" as const, text }], details: { outcomes, count: rows.length, omitted, outputProblem }, isError: !usable };
 }

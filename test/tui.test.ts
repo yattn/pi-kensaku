@@ -63,3 +63,12 @@ test("fetch shows switching, partial success, and failure without echoing URL cr
   assert.equal(screen(row)[2], "exa: timed out");
   assert.doesNotMatch(screen(tool("web_fetch", { url: "https://user:password@example.org/" })).join("\n"), /user|password/);
 });
+
+test("fetch shows that no page text was returned even when metadata fits", () => {
+  const url = "https://example.org/page";
+  const row = tool("web_fetch", { url });
+  row.updateResult(render([{ provider: "exa", pages: [{ url, body: ["Long paragraph. ".repeat(100)] }] }], 1, 256, "fetch"));
+  const collapsed = screen(row);
+  assert.match(collapsed[1], /^Failed · exa · \d+ chars · omitted$/);
+  assert.equal(collapsed[2], "No page text returned.");
+});

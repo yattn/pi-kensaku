@@ -38,6 +38,7 @@ export function webRenderers(name: "web_search" | "web_fetch"): ToolRenderers {
         const switchingTo = error && i === 0 && !all ? outcomes[1]?.provider : undefined;
         return error || note ? [`${provider}: ${error ?? note}${switchingTo ? ` → ${switchingTo}` : ""}`] : [];
       });
+      if (summary?.outputProblem) issues.unshift(summary.outputProblem);
       const status = isError ? theme.fg("error", "Failed")
         : issues.length ? theme.fg("warning", "Partial success") : theme.fg("success", "Success");
       const providers = (sources.length ? sources : outcomes).map(({ provider }) => provider).join(" + ");

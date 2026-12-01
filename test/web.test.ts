@@ -92,6 +92,22 @@ test("applies the search count and complete output budget", async () => {
   assert.equal(result.details.omitted, true);
 });
 
+test("reports failure when no search results fit, without retrying a successful provider response", async (t) => {
+  const raw = { structuredContent: { results: [
+    { url: "https://example.org/page", title: "Long title ".repeat(500), highlights: ["Search excerpt"] },
+  ] } };
+  const { call, names } = mockCalls(t, async (name) => response(name, raw));
+  const result = await createWebTools().execute(query, call);
+  const output = textOf(result.content);
+  assert.deepEqual(names(), [toolName("exa", "search")]);
+  assert.equal(result.isError, true);
+  assert.equal(result.details.count, 0);
+  assert.equal(result.details.omitted, true);
+  assert.match(output, /Sources: exa[\s\S]*No search results fit/);
+  assert.doesNotMatch(output, /"url":|Search excerpt/);
+  assert.ok(output.length <= 4000);
+});
+
 test("keeps useful excerpts from long single-paragraph search results within the output limit", async () => {
   const english = "Pi delegates MCP transport and authentication to the host. ";
   const japanese = "検索結果の出典を確認できます。🙂";
@@ -122,6 +138,7 @@ test("focused fetch favors relevant paragraphs and keeps fenced code, tables, an
   assert.deepEqual(call.mock.calls[0].arguments.slice(0, 2), [toolName("parallel", "fetch"), {
     urls: ["https://example.org/roles"], objective: "Permission policy", full_content: false,
   }]);
+  assert.equal(result.isError, false);
   for (const value of [fence, link, "Permission policy: read-only.", "Some results or text omitted"]) assert.ok(output.includes(value), value);
   assert.doesNotMatch(output, /Unrelated fluff|Full body|\| Permission|missing closing fence/);
   assert.ok(output.length <= 350);
@@ -135,20 +152,22 @@ test("preserves a fitting table and falls back to JSON text only when structured
   assert.ok(textOf(result.content).includes(table));
 });
 
-test("does not return a partial fence or table when it is the only fetched block", async () => {
+test("reports missing page text instead of returning a partial fence or table", async () => {
   const bodies = [
     "```sh\n" + "code inside fence\n".repeat(100) + "```",
     "| Table header | Value |\n| --- | --- |\n" + "| Table row | Value |\n".repeat(100),
   ];
   const web = createWebTools();
   for (const body of bodies) {
-    const raw = wrap(`# Page\nURL: https://example.org/page\n\n${body}`);
-    const result = await web.execute({ kind: "fetch", url: "https://example.org/page", maxChars: 350 }, async (name) => response(name, raw));
+    const raw = wrap(`# ${"Long title ".repeat(8).trimEnd()}\nURL: https://example.org/page\n\n${body}`);
+    const result = await web.execute({ kind: "fetch", url: "https://example.org/page", maxChars: 256 }, async (name) => response(name, raw));
     const output = textOf(result.content);
-    assert.equal(result.isError, false);
+    assert.equal(result.isError, true);
+    assert.equal(result.details.omitted, true);
+    assert.match(output, /Sources: exa[\s\S]*"url":"https:\/\/example.org\/page"/);
+    assert.match(output, /No page text returned/);
     assert.doesNotMatch(output, /```|code inside fence|Table header|Table row/);
-    assert.match(output, /Some results or text omitted/);
-    assert.ok(output.length <= 350);
+    assert.ok(output.length <= 256);
   }
 });
 
