@@ -8,7 +8,7 @@ import { StreamableHttpTransport } from "@earendil-works/pi-mcp";
 import { BACKENDS, textOf } from "../src/providers.ts";
 import { piSession } from "./pi-session.ts";
 
-test("Pi registers scoped backends and gives a model without web search only the two unified tools", { timeout: 5000 }, async (t) => {
+test("Pi registers scoped backends and honors an allowlist for a model without web search", { timeout: 5000 }, async (t) => {
   const pending = Promise.withResolvers<void>();
   t.after(() => pending.resolve());
   const started = Promise.withResolvers<void>();
@@ -235,7 +235,7 @@ test("Pi's denylist keeps the default tools and only the unified Web entry point
 
   faux.setResponses([
     (context) => {
-      assert.deepEqual(getCurrentTools(context.messages).map(({ name }) => name).sort(), ["bash", "edit", "read", "web_fetch", "web_search", "write"]);
+      assert.deepEqual(getCurrentTools(context.messages).map(({ name }) => name).sort(), ["bash", "edit", "read", "web_fetch", "web_read", "web_search", "write"]);
       return fauxAssistantMessage(fauxToolCall("web_search", { query: "Pi documentation" }));
     },
     fauxAssistantMessage("Done"),

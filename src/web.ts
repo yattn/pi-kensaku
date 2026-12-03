@@ -1,6 +1,7 @@
 import type { AgentToolUpdateCallback, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { render } from "./output.ts";
 import { httpUrl, normalize, type Normalized, PROVIDERS, type Provider, record, textOf, toolName } from "./providers.ts";
+import type { OfferRetention } from "./references.ts";
 
 export const SEARCH_CHARS = 4000;
 export const FETCH_CHARS = 6000;
@@ -61,7 +62,7 @@ export function createWebTools() {
   return {
     startTask() { task++; },
     async execute(request: Request, executeTool: ExtensionToolContext["executeTool"], signal?: AbortSignal,
-      { timeoutMs, onUpdate }: { timeoutMs?: number; onUpdate?: AgentToolUpdateCallback<WebDetails> } = {}) {
+      { timeoutMs, onUpdate, offerRetention }: { timeoutMs?: number; onUpdate?: AgentToolUpdateCallback<WebDetails>; offerRetention?: OfferRetention } = {}) {
       request = { ...request, objective: request.objective?.trim() || undefined };
       if (request.kind === "search" && !request.query.trim()) throw new Error("A non-blank search query is required.");
       if (request.kind === "fetch" && !httpUrl(request.url)) throw new Error("A public HTTP(S) URL without credentials is required.");
@@ -117,7 +118,7 @@ export function createWebTools() {
         }
         results.push(fallback);
       }
-      return render(results, limit, maxChars, request.kind, request.objective);
+      return render(results, limit, maxChars, request.kind, request.objective, offerRetention);
     },
   };
 }
