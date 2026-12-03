@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { ProcessTerminal, stripTerminalSequences, TuiMainScreen, visibleWidth } from "@earendil-works/pi-tui";
 import { render } from "../src/output.ts";
+import { createReferences } from "../src/references.ts";
 import { webRenderers } from "../src/renderers.ts";
 
 initTheme("dark", false);
@@ -64,11 +65,17 @@ test("fetch shows switching, partial success, and failure without echoing URL cr
   assert.doesNotMatch(screen(tool("web_fetch", { url: "https://user:password@example.org/" })).join("\n"), /user|password/);
 });
 
-test("fetch shows that no page text was returned even when metadata fits", () => {
+test("fetch keeps its failure status and shows an available reference on expansion", () => {
   const url = "https://example.org/page";
   const row = tool("web_fetch", { url });
-  row.updateResult(render([{ provider: "exa", pages: [{ url, body: ["Long paragraph. ".repeat(100)] }] }], 1, 256, "fetch"));
+  const result = render([{ provider: "exa", pages: [{ url, body: ["Long paragraph. ".repeat(100)] }] }], 1, 256, "fetch", undefined, createReferences().offer);
+  row.updateResult(result);
   const collapsed = screen(row);
   assert.match(collapsed[1], /^Failed · exa · \d+ chars · omitted$/);
   assert.equal(collapsed[2], "No page text returned.");
+  assert.doesNotMatch(collapsed.join("\n"), /Ref:/);
+  row.setExpanded(true);
+  const expanded = screen(row).join("\n");
+  assert.match(expanded, /Ref: [A-Za-z0-9_-]+\.1/);
+  assert.doesNotMatch(expanded, /Long paragraph/);
 });

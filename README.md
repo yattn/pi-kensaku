@@ -1,6 +1,6 @@
 # pi-kensaku
 
-Pi の Web 検索と本文取得を、Exa と Parallel の公式リモート MCP につなぐ拡張です。公開ツールは `web_search` と `web_fetch` の 2 つです。モデルに Web 検索が内蔵されていなくても、Pi のツールを呼び出せるモデルなら利用できます。
+Pi の Web 検索と本文取得を、Exa と Parallel の公式リモート MCP につなぐ拡張です。`web_search` で検索し、`web_fetch` で本文を取得します。`web_read` を使うと、取得済みの本文を再取得せずに探して読めます。モデルに Web 検索が内蔵されていなくても、Pi のツールを呼び出せるモデルなら利用できます。
 
 ## 試す
 
@@ -25,6 +25,7 @@ cd pi-kensaku
 | --- | --- | --- | --- |
 | `web_search` | `query`, `objective?`, `limit?`, `provider?` | Exa | 既定 5 件、指定は 1〜20 件。全体で 4,000 文字 |
 | `web_fetch` | `url`, `objective?`, `maxChars?`, `provider?` | 通常は Exa。目的を指定した取得と PDF は Parallel | 既定 6,000 文字。`maxChars` は 256〜6,000 |
+| `web_read` | `ref`, `find?`, `startBlock?`, `maxChars?` | 通信なし | 既定 6,000 文字。`maxChars` は 256〜6,000 |
 
 `provider` は `auto`（既定）、`exa`、`parallel` から選べます。`auto` は結果を得られなかったとき、残り時間内でもう一方を最大 1 回試します。先に提供元がタイムアウトを返した場合は切り替えますが、共通の期限に達した場合は切り替えません。検索では `all` も選べます。両方へ並列に問い合わせ、片方が失敗した場合も成功した側の結果と失敗理由を返します。
 
@@ -60,6 +61,33 @@ return { search, pages };
 - 検索結果と本文は通常のテキスト出力と同じです。JSON に変換した構造化結果全体にも、検索 4,000 文字、取得は `maxChars`（最大 6,000 文字）の上限を適用します。Pi は構造化結果をモデルやセッション記録に自動で追加しません。スクリプトで出力した値だけが結果本文になります。
 
 `tools.mcp__kensaku_exa__web_search_exa(...)` などの MCP ツールを直接呼ぶと、Pi 標準の MCP 応答が返ります。その場合は、統一ツールの提供元の切り替え、正規化、出力制限は適用されません。
+
+## 取得済みの本文を探す・読む
+
+`web_fetch` が表示しきれなかった本文を保持した場合、出力に `Ref:` が付きます。TUI では `Ctrl+O` で取得結果を展開すると参照を確認できます。たとえば RFC 9110 の PDF を取得したあと、「取得結果の参照を使って、再取得せずに `delay-seconds` を含む箇所を読んで」と頼めます。`--tools` で利用するツールを列挙する場合は `web_read` も含めてください。
+
+- `find` は大文字・小文字を区別する文字列です。一致を含む段落、表、コードブロックを丸ごと、ブロック番号付きで返します。同じブロックは一度だけ返し、ブロックをまたぐ一致は検索しません。
+- `startBlock` は読み始めるブロック番号（先頭は `1`）です。`find` を省くと、その位置から順に読みます。結果に `nextBlock` があれば、同じ `ref` と `find` に `startBlock: nextBlock` を加えて続きを読めます。
+- 出典や省略表示も含め、通常の出力と JSON 化後の構造化結果はどちらも `maxChars` 以内です。一致なしは `blocks: []` かつ `isError: false`、一致したブロックが一つも出力枠に収まらなければ `isError: true` です。長すぎるブロックや閉じていないコードフェンスは途中で切らずに省きます。
+
+Codemode では、`web_fetch` の構造化結果にある `ref` をそのまま使えます。すでに参照が分かっている場合は `web_read` だけを実行します。
+
+```js
+const fetched = await tools.web_fetch({
+  url: "https://www.rfc-editor.org/rfc/rfc9110.pdf",
+  objective: "Find the Retry-After definition and delay-seconds in section 10.2.3",
+  maxChars: 450,
+});
+if (!fetched.ref) return fetched;
+const found = await tools.web_read({ ref: fetched.ref, find: "delay-seconds", maxChars: 1200 });
+return { ref: fetched.ref, ...found };
+```
+
+参照できるのは、提供元が実際に返した本文のうち、安全に出力できる Markdown ブロックです。Exa に指定する取得上限（6,000 文字）や Parallel の抜粋モードは変わりません。`excerpt: true` の場合は提供元の抜粋だけが対象で、提供元が返していない箇所は検索できません。
+
+保持するのは最大 4 件です。出典情報と本文を UTF-8 の JSON にして、1 件あたり 128 KiB までセッションのメモリに保持します。上限を超えた本文は保持せず、出力枠に余裕があれば `retentionError: "size_limit"` で知らせます。本文がすべて表示された場合や、参照を取得結果と一緒に出力枠に収められない場合も `ref` は付きません。逆に、取得結果の出力枠に本文が一つも入らず `isError: true` の場合も、`ref` があれば読み直せます。
+
+5 件目からは最も古い参照が失効します。セッションの終了・切り替え・再開や `/reload` でも参照は使えなくなります。無効な参照、失効した参照、別セッションの参照は別々のエラーになり、自動で再取得することはありません。拡張は保持した本文をファイルやセッション履歴に書き込みません。
 
 ## TUI の表示
 
