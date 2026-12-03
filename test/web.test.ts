@@ -78,6 +78,12 @@ test("all dispatches both providers in parallel, uses structuredContent first, a
     assert.ok(output.includes(value), value);
   }
   assert.doesNotMatch(output, /Duplicate hit|Duplicate representation/);
+  assert.ok("results" in result.structuredContent);
+  assert.deepEqual(result.structuredContent.results.map((hit) => hit.url), [url, "http://example.org/a", url + "?lang=ja", url + "/", url + "#part"]);
+  for (const { text, ...metadata } of result.structuredContent.results) {
+    assert.ok(output.includes(JSON.stringify(metadata)));
+    assert.ok(text && output.includes(text));
+  }
 });
 
 test("applies the search count and complete output budget", async () => {
@@ -90,6 +96,10 @@ test("applies the search count and complete output budget", async () => {
   assert.doesNotMatch(output, /example.org\/5/);
   assert.equal(result.details.count, 5);
   assert.equal(result.details.omitted, true);
+  assert.ok("results" in result.structuredContent);
+  assert.equal(result.structuredContent.results.length, 5);
+  assert.equal(result.structuredContent.omitted, true);
+  assert.ok(JSON.stringify(result.structuredContent).length <= 4000);
 });
 
 test("reports failure when no search results fit, without retrying a successful provider response", async (t) => {
@@ -106,6 +116,10 @@ test("reports failure when no search results fit, without retrying a successful 
   assert.match(output, /Sources: exa[\s\S]*No search results fit/);
   assert.doesNotMatch(output, /"url":|Search excerpt/);
   assert.ok(output.length <= 4000);
+  assert.ok("results" in result.structuredContent);
+  assert.deepEqual(result.structuredContent.results, []);
+  assert.equal(result.structuredContent.isError, true);
+  assert.equal(result.structuredContent.omitted, true);
 });
 
 test("keeps useful excerpts from long single-paragraph search results within the output limit", async () => {
@@ -125,6 +139,30 @@ test("keeps useful excerpts from long single-paragraph search results within the
   assert.ok(output.isWellFormed());
 });
 
+test("counts JSON escaping for both search excerpts and fetched blocks", async () => {
+  const web = createWebTools();
+  const url = "https://example.org/";
+  const escaped = '"\\\u0001🙂';
+  const paragraph = escaped.repeat(550);
+  const search = await web.execute(query, async (name) => response(name, wrap(exaHit(url, paragraph))));
+  assert.ok("results" in search.structuredContent);
+  const excerpt = search.structuredContent.results[0].text;
+  assert.ok(excerpt && excerpt.isWellFormed() && excerpt.length < paragraph.length && paragraph.startsWith(excerpt));
+  assert.ok(textOf(search.content).includes(excerpt));
+  assert.equal(search.structuredContent.omitted, true);
+  assert.ok(JSON.stringify(search.structuredContent).length <= 4000);
+
+  const body = `First paragraph.\n\n${escaped.repeat(15)}`;
+  const raw = { structuredContent: { results: [{ url, text: body }] } };
+  const fetch = await web.execute({ kind: "fetch", url, maxChars: 256 }, async (name) => response(name, raw));
+  assert.ok("page" in fetch.structuredContent);
+  assert.equal(fetch.structuredContent.page?.text, "First paragraph.");
+  assert.equal(fetch.structuredContent.omitted, true);
+  assert.ok(JSON.stringify(fetch.structuredContent).length <= 256);
+  assert.ok(textOf(fetch.content).length <= 256);
+  assert.doesNotMatch(textOf(fetch.content), /\u0001/);
+});
+
 test("focused fetch favors relevant paragraphs and keeps fenced code, tables, and inline links intact", async (t) => {
   const fence = "```sh\npermission 1\n\npermission 2\n```";
   const table = "| Permission | Role |\n| --- | --- |\n| Read | User |";
@@ -142,6 +180,10 @@ test("focused fetch favors relevant paragraphs and keeps fenced code, tables, an
   for (const value of [fence, link, "Permission policy: read-only.", "Some results or text omitted"]) assert.ok(output.includes(value), value);
   assert.doesNotMatch(output, /Unrelated fluff|Full body|\| Permission|missing closing fence/);
   assert.ok(output.length <= 350);
+  assert.ok("page" in result.structuredContent);
+  assert.equal(result.structuredContent.page?.text, [fence, link, "Permission policy: read-only."].join("\n\n"));
+  assert.equal(result.structuredContent.page?.excerpt, true);
+  assert.ok(JSON.stringify(result.structuredContent).length <= 350);
 });
 
 test("preserves a fitting table and falls back to JSON text only when structuredContent cannot be used", async () => {
@@ -168,7 +210,15 @@ test("reports missing page text instead of returning a partial fence or table", 
     assert.match(output, /No page text returned/);
     assert.doesNotMatch(output, /```|code inside fence|Table header|Table row/);
     assert.ok(output.length <= 256);
+    assert.ok("page" in result.structuredContent);
+    assert.equal(result.structuredContent.isError, true);
+    assert.equal(result.structuredContent.omitted, true);
+    assert.equal(result.structuredContent.page?.url, "https://example.org/page");
+    assert.equal(result.structuredContent.page?.text, undefined);
   }
+  const missing = { structuredContent: { results: [{ url: "https://example.org/page" }] } };
+  const result = await web.execute({ kind: "fetch", url: "https://example.org/page", provider: "exa" }, async (name) => response(name, missing));
+  assert.deepEqual(JSON.parse(JSON.stringify(result.structuredContent)), { outcomes: [{ provider: "exa", error: "empty result" }], isError: true, omitted: false });
 });
 
 test("distinguishes empty results, malformed responses, MCP errors, and transport exceptions", async (t) => {
@@ -301,6 +351,7 @@ test("one deadline signals cancellation and prevents starting a fallback after i
   assert.ok(performance.now() - start < 1000);
   assert.equal(result.isError, true);
   assert.match(textOf(result.content), /exa: timed out/);
+  assert.deepEqual(result.structuredContent, { results: [], outcomes: [{ provider: "exa", error: "timed out" }], isError: true, omitted: false });
   assert.deepEqual(names(), [toolName("exa", "search")]);
 });
 

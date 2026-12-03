@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { fetchOutputSchema, searchOutputSchema } from "./output.ts";
 import { BACKENDS, PROVIDERS, toolName } from "./providers.ts";
 import { webRenderers } from "./renderers.ts";
 import { createWebTools, FETCH_CHARS, type FetchInput, SEARCH_CHARS, type SearchInput, targets } from "./web.ts";
@@ -38,6 +39,7 @@ export default function kensaku(pi: ExtensionAPI) {
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
       provider: Type.Optional(Type.Enum([...fetchProviders, "all"], { type: "string", description: "auto prefers Exa; all queries both providers." })),
     }, { additionalProperties: false }),
+    outputSchema: searchOutputSchema,
     reachesTools: (input) => targets({ ...(input as SearchInput), kind: "search" }).map((provider) => toolName(provider, "search")),
     execute(_id, input, signal, onUpdate, ctx) {
       return web.execute({ ...input, kind: "search" }, ctx.executeTool, signal, { onUpdate });
@@ -57,6 +59,7 @@ export default function kensaku(pi: ExtensionAPI) {
       maxChars: Type.Optional(Type.Integer({ minimum: 256, maximum: FETCH_CHARS })),
       provider: Type.Optional(Type.Enum(fetchProviders, { type: "string", description: "auto prefers Parallel for PDFs and focused excerpts, Exa otherwise." })),
     }, { additionalProperties: false }),
+    outputSchema: fetchOutputSchema,
     reachesTools: (input) => targets({ ...(input as FetchInput), kind: "fetch" }).map((provider) => toolName(provider, "fetch")),
     execute(_id, input, signal, onUpdate, ctx) {
       return web.execute({ ...input, kind: "fetch" }, ctx.executeTool, signal, { onUpdate });
