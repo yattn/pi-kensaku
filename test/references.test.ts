@@ -60,24 +60,51 @@ test("only publishes a reference for omitted readable text, and a retention limi
   assert.deepEqual(unavailable, normal);
 });
 
-test("adding a reference preserves the fetch result and failure flag", () => {
+test("makes room for a reference without changing the fetch failure flag", () => {
   const store = createReferences();
   const fence = "```text\n" + "Long code line\n".repeat(50) + "```";
-  const tight = [{ provider: "parallel" as const, pages: [{ url, title: "x".repeat(80), body: [fence] }] }];
-  const preview = render(tight, 1, 256, "fetch");
+  const attempts = [{ provider: "parallel" as const, pages: [{ url, title: "x".repeat(80), body: [fence] }] }];
+  const preview = render(attempts, 1, 256, "fetch");
   assert.equal(preview.isError, true);
-  assert.deepEqual(render(tight, 1, 256, "fetch", undefined, store.offer), preview);
+  assert.match(textOf(preview.content), /"title"/); // Metadata alone fills the preview.
 
-  const noBody = [{ provider: "parallel" as const, pages: [{ url, body: [fence] }] }];
-  const result = render(noBody, 1, 256, "fetch", undefined, store.offer);
+  const result = render(attempts, 1, 256, "fetch", undefined, store.offer);
   assert.equal(result.isError, true);
   assert.match(textOf(result.content), /No page text returned/);
   const ref = "ref" in result.structuredContent ? result.structuredContent.ref : undefined;
-  assert.ok(ref);
-  assert.match(ref, /\.1$/);
+  assert.ok(ref && textOf(result.content).includes(ref));
   assert.ok(textOf(result.content).length <= 256 && JSON.stringify(result.structuredContent).length <= 256);
   const reread = readReference(store.get(ref), { maxChars: 1500 });
   assert.deepEqual(reread.structuredContent.blocks, [{ block: 1, text: fence }]);
+});
+
+test("reserves JSON space for a reference but keeps a preview if reserving would lose all its text", () => {
+  const store = createReferences();
+  const preferred = "The preferred paragraph.";
+  const oversized = "Long omitted paragraph. ".repeat(100);
+  const attempts = (body: string[]) => [
+    { provider: "parallel" as const, error: "rate limited (429; retry after 2026-10-01T17:01:00.000Z)" },
+    { provider: "exa" as const, note: "may not match the objective", pages: [{ url, body }] },
+  ];
+  const body = [preferred, "b".repeat(39), oversized];
+  const preview = render(attempts(body), 1, 350, "fetch", preferred);
+  assert.ok("page" in preview.structuredContent);
+  assert.equal(preview.structuredContent.page?.text, body.slice(0, 2).join("\n\n"));
+  const result = render(attempts(body), 1, 350, "fetch", preferred, store.offer);
+  assert.equal(result.isError, false);
+  assert.ok("ref" in result.structuredContent && result.structuredContent.ref);
+  assert.equal(result.structuredContent.page?.text, preferred);
+  assert.deepEqual(store.get(result.structuredContent.ref).blocks, body);
+  assert.ok(textOf(result.content).length <= 350 && JSON.stringify(result.structuredContent).length <= 350);
+
+  const withRoom = render(attempts(body), 1, 400, "fetch", preferred, store.offer);
+  assert.ok("ref" in withRoom.structuredContent && withRoom.structuredContent.ref);
+  assert.deepEqual(withRoom.structuredContent.page, preview.structuredContent.page);
+
+  const solePreview = attempts(["b".repeat(67), oversized]);
+  const normal = render(solePreview, 1, 350, "fetch");
+  assert.equal(normal.isError, false);
+  assert.deepEqual(render(solePreview, 1, 350, "fetch", undefined, store.offer), normal);
 });
 
 test("finds exact strings in whole Markdown blocks and continues within the JSON and text budgets", () => {
@@ -95,12 +122,7 @@ test("finds exact strings in whole Markdown blocks and continues within the JSON
   assert.deepEqual(continued.structuredContent.blocks, [{ block: 3, text: table }]);
   assert.ok(textOf(continued.content).includes(table));
   assert.equal(continued.structuredContent.omitted, true);
-  assert.equal(continued.structuredContent.nextBlock, undefined);
-
-  const tooLong = readReference(page, { find: "Oversized", maxChars: 6000 });
-  assert.equal(tooLong.isError, true);
-  assert.match(textOf(tooLong.content), /No matching blocks fit/);
-  assert.doesNotMatch(textOf(tooLong.content), /Oversized/);
+  assert.equal(continued.structuredContent.nextBlock, 4);
   for (const find of [".*", "closing"]) {
     const missing = readReference(page, { find, maxChars: 256 });
     assert.equal(missing.isError, false);
@@ -112,11 +134,61 @@ test("finds exact strings in whole Markdown blocks and continues within the JSON
   assert.throws(() => readReference(page, { startBlock: 6, maxChars: 256 }), /beyond the retained text/);
 });
 
+test("excerpts long plain text around the literal match within both output budgets", () => {
+  const find = '照合語🙂"';
+  const surrounding = '普通の文"\\\u0001🙂'.repeat(1000);
+  const prose = `${surrounding} 直前 ${find} 直後 ${surrounding}`;
+  const page = fixture([prose, `Another match: ${find}`]);
+  const result = readReference(page, { find, maxChars: 350 });
+  const [row] = result.structuredContent.blocks;
+  assert.equal(result.isError, false);
+  assert.equal(result.structuredContent.omitted, true);
+  assert.equal(result.structuredContent.nextBlock, 2);
+  assert.equal(row.block, 1);
+  assert.equal(row.partial, true);
+  assert.ok(row.text.includes(`直前 ${find} 直後`) && prose.includes(row.text) && row.text.isWellFormed());
+  assert.match(textOf(result.content), /Block 1 \(partial\):/);
+  assert.ok(textOf(result.content).includes(row.text));
+  assert.ok(textOf(result.content).length <= 350 && JSON.stringify(result.structuredContent).length <= 350);
+  const next = readReference(page, { find, startBlock: 2, maxChars: 350 });
+  assert.deepEqual(next.structuredContent.blocks, [{ block: 2, text: `Another match: ${find}` }]);
+  assert.equal(next.structuredContent.omitted, false);
+
+  const longNeedle = "語".repeat(256);
+  const tooTight = readReference(fixture([surrounding + longNeedle]), { find: longNeedle, maxChars: 256 });
+  assert.equal(tooTight.isError, true);
+  assert.deepEqual(tooTight.structuredContent.blocks, []);
+  assert.match(textOf(tooTight.content), /No matching blocks fit/);
+});
+
+test("does not excerpt protected Markdown or unfiltered blocks that do not fit", () => {
+  const find = "keyword";
+  const prose = `${find} ${"Long paragraph. ".repeat(600)}`;
+  for (const block of [
+    `\`\`\`text\n${prose}\n\`\`\``,
+    `    ${prose}`,
+    `| Header | Value |\n| --- | --- |\n| Row | ${prose} |`,
+    `[${find}](https://example.org/) ${prose}`,
+    `${prose} [link][id]\n\n[id]: https://example.org/`,
+    `${prose} https://example.org/`,
+  ]) {
+    const result = readReference(fixture([block]), { find, maxChars: 6000 });
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.omitted, true);
+    assert.deepEqual(result.structuredContent.blocks, []);
+    assert.doesNotMatch(textOf(result.content), /keyword/);
+  }
+  const positioned = readReference(fixture([prose, "Following block."]), { maxChars: 6000 });
+  assert.deepEqual(positioned.structuredContent.blocks, [{ block: 2, text: "Following block." }]);
+});
+
 test("Pi reads omitted provider text directly and from codemode with no additional MCP requests", { timeout: 10_000 }, async (t) => {
   const needle = "再参照の目印";
   const fence = "```text\nBefore the match.\n" + needle + "\n\n" + "After the match. ".repeat(24) + "\n```";
   const table = "| Label | Value |\n| --- | --- |\n| " + needle + " | " + "A longer table value. ".repeat(16) + "|";
-  const excerpt = ["Short introduction.", "RETAINED_ONLY_FILLER ".repeat(1400), fence, table, "```md\nINCOMPLETE_FENCE_BODY"].join("\n\n");
+  const proseNeedle = "長い段落の目印🙂";
+  const filler = "Retained only filler. ".repeat(700);
+  const excerpt = ["Short introduction.", filler + proseNeedle + filler, fence, table, "```md\nINCOMPLETE_FENCE_BODY"].join("\n\n");
   const requests: string[] = [];
   const { session, faux } = await piSession(t, ({ name }) => {
     const backend = name === BACKENDS.exa.server ? BACKENDS.exa : BACKENDS.parallel;
@@ -168,8 +240,10 @@ test("Pi reads omitted provider text directly and from codemode with no addition
       const ref = ${JSON.stringify(ref)};
       const page = await tools.web_read({ ref, find: ${JSON.stringify(needle)} });
       const absent = await tools.web_read({ ref, find: "全文にしかない語" });
+      const { blocks: [passage] } = await tools.web_read({ ref, find: ${JSON.stringify(proseNeedle)}, maxChars: 350 });
+      const partial = passage?.partial === true && passage.text.includes(${JSON.stringify(proseNeedle)});
       const blocked = await tools.web_read({ ref, find: "denied" }).then(() => false, e => e.message.includes("Read denied"));
-      return { from: page.url, source: page.source, excerpt: page.excerpt, found: page.blocks.map(({ block }) => block), absent: absent.blocks.length, blocked };
+      return { from: page.url, source: page.source, excerpt: page.excerpt, found: page.blocks.map(({ block }) => block), absent: absent.blocks.length, partial, blocked };
     ` })),
     fauxAssistantMessage("Done"),
   ]);
@@ -179,11 +253,11 @@ test("Pi reads omitted provider text directly and from codemode with no addition
   assert.ok(!read.isError && textOf(read.content).includes(fence) && textOf(read.content).includes(table));
   assert.equal(script.isError, false);
   assert.deepEqual(JSON.parse(textOf(script.content).trim().split("\n").at(-1)!), {
-    from: url, source: "parallel", excerpt: true, found: [3, 4], absent: 0, blocked: true,
+    from: url, source: "parallel", excerpt: true, found: [3, 4], absent: 0, partial: true, blocked: true,
   });
   assert.ok(session.sessionFile);
   const history = readFileSync(session.sessionFile, "utf8");
-  assert.equal(history.match(/RETAINED_ONLY_FILLER|INCOMPLETE_FENCE_BODY|UNRETURNED_MCP_TEXT|UNSELECTED_FULL_BODY|"structuredContent":/)?.[0], undefined);
+  assert.doesNotMatch(history, /Retained only filler|INCOMPLETE_FENCE_BODY|UNRETURNED_MCP_TEXT|UNSELECTED_FULL_BODY|"structuredContent":/);
   assert.equal(history.match(/Before the match\./g)?.length, 1);
 
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "new" });

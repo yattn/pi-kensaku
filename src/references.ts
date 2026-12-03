@@ -1,10 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { type Static, Type } from "typebox";
+import { fitExcerpt, isClippableProse } from "./output.ts";
 import { type Page, PROVIDERS, type Provider } from "./providers.ts";
 
 export type RetainedPage = Pick<Page, "url" | "excerpt"> & { source: Provider; blocks: readonly string[]; incomplete: boolean };
+export type RetentionFields = { ref: string } | { retentionError: "size_limit" };
 export type OfferRetention = (page: RetainedPage) => {
-  fields: { ref: string } | { retentionError: "size_limit" };
+  fields: RetentionFields;
   commit?: () => void;
 } | undefined;
 
@@ -57,15 +59,27 @@ export function createReferences() {
   };
 }
 
+const readBlockSchema = Type.Object({
+  block: Type.Integer(),
+  text: Type.String(),
+  partial: Type.Optional(Type.Literal(true, { description: "Only the text around the match is shown." })),
+});
+type ReadBlock = Static<typeof readBlockSchema>;
+
 export const readOutputSchema = Type.Object({
   url: Type.String(),
   source: Type.Enum(PROVIDERS, { type: "string" }),
   excerpt: Type.Optional(Type.Literal(true)),
-  blocks: Type.Array(Type.Object({ block: Type.Integer(), text: Type.String() })),
+  blocks: Type.Array(readBlockSchema),
   nextBlock: Type.Optional(Type.Integer({ description: "Pass as startBlock to continue with the same find string." })),
   isError: Type.Boolean(),
   omitted: Type.Boolean(),
 });
+
+function isPlainParagraph(text: string) {
+  return isClippableProse(text) && !/[*_]|:\/\/|\bwww\.|\S@\S/i.test(text)
+    && !/^ {0,3}(?:[\t#>]|(?:[-+]|\d{1,9}[.)])(?:[ \t]|$)|[-=]+[ \t]*$)/m.test(text);
+}
 
 export function readReference(page: RetainedPage, { find, startBlock = 1, maxChars }: { find?: string; startBlock?: number; maxChars: number }) {
   if (startBlock > page.blocks.length) throw new Error("Start block is beyond the retained text.");
@@ -75,26 +89,37 @@ export function readReference(page: RetainedPage, { find, startBlock = 1, maxCha
   const noMatch = "\n\n[No matching blocks.]";
   const noFit = "\n\n[No matching blocks fit.]";
   const incomplete = "\n\n[Unclosed code fence omitted.]";
-  const omission = (next?: number) => `\n\n[Some blocks omitted${next === undefined ? "" : `; continue with startBlock=${next}`}.]`;
+  const omission = (next?: number) => `\n\n[Some text omitted${next === undefined ? "" : `; continue with startBlock=${next}`}.]`;
   const textCost = header.length + Math.max(noMatch.length + (page.incomplete ? incomplete.length : 0), noFit.length, omission(page.blocks.length).length);
   const jsonCost = JSON.stringify({ ...data, nextBlock: page.blocks.length }).length;
   const blockBudget = maxChars - Math.max(textCost, jsonCost);
   if (blockBudget < 0) throw new Error("Source information does not fit within maxChars.");
 
+  const rowCost = (row: ReadBlock, prefix: string) => row.text.length > blockBudget ? Infinity
+    : Math.max(prefix.length + row.text.length, JSON.stringify(row).length + 1);
   let budget = blockBudget;
   let matched = false;
   data.omitted = page.incomplete;
   const content = [header];
   for (let i = startBlock - 1; i < page.blocks.length; i++) {
     const text = page.blocks[i];
-    if (find !== undefined && !text.includes(find)) continue;
+    const match = find === undefined ? -1 : text.indexOf(find);
+    if (find !== undefined && match < 0) continue;
     matched = true;
-    const row = { block: i + 1, text };
-    const prefix = `\n\nBlock ${row.block}:\n\n`;
-    const cost = text.length > blockBudget ? Infinity : Math.max(prefix.length + text.length, JSON.stringify(row).length + 1);
+    const block = i + 1;
+    const label = `\n\nBlock ${block}`;
+    let row: ReadBlock = { block, text };
+    let prefix = `${label}:\n\n`;
+    let cost = rowCost(row, prefix);
     if (cost > blockBudget) {
+      // A block that fits on its own should be paged, not clipped to the remaining space.
       data.omitted = true;
-      continue;
+      if (find === undefined || !isPlainParagraph(text)) continue;
+      prefix = `${label} (partial):\n\n`;
+      row = { block, text: "", partial: true };
+      row.text = fitExcerpt(text, blockBudget - rowCost(row, prefix), match, match + find.length);
+      if (!row.text) continue;
+      cost = rowCost(row, prefix);
     }
     if (cost > budget) {
       data.omitted = true;
@@ -103,7 +128,7 @@ export function readReference(page: RetainedPage, { find, startBlock = 1, maxCha
     }
     budget -= cost;
     data.blocks.push(row);
-    content.push(prefix + text);
+    content.push(prefix + row.text);
   }
   data.isError = matched && data.blocks.length === 0;
   if (!matched) {

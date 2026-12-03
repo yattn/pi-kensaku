@@ -1,6 +1,6 @@
 import { type Static, Type } from "typebox";
 import { type Normalized, type Operation, type Page, PROVIDERS, type Provider } from "./providers.ts";
-import type { OfferRetention } from "./references.ts";
+import type { OfferRetention, RetentionFields } from "./references.ts";
 
 type Attempt = Normalized & { provider: Provider };
 type SourcedPage = Page & { source: Provider };
@@ -77,17 +77,44 @@ function markdownBlocks(body: string): { blocks: string[]; incomplete: boolean }
   return { blocks: hasDefinitions && blocks.length ? [blocks.join(SEPARATOR)] : blocks, incomplete: !!fence };
 }
 
+// Leave links, tables and code intact or omit them.
+export const isClippableProse = (text: string) => !/[`~[<|]|^(?:\t| {4})/m.test(text);
+
+function splitsPair(text: string, index: number) {
+  const before = text.charCodeAt(index - 1);
+  const after = text.charCodeAt(index);
+  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+}
+
+export function fitExcerpt(text: string, budget: number, start = 0, end = start) {
+  // Keep the entire match, then add context on both sides without splitting code points.
+  start -= Number(splitsPair(text, start));
+  end += Number(splitsPair(text, end));
+  budget -= jsonStringLength(text.slice(start, end));
+  if (budget < 0) return "";
+  while (budget > 0) {
+    const left = Math.max(0, start - 1 - Number(splitsPair(text, start - 1)));
+    const right = Math.min(text.length, end + 1 + Number(splitsPair(text, end + 1)));
+    const leftCost = left === start ? Infinity : jsonStringLength(text.slice(left, start));
+    const rightCost = right === end ? Infinity : jsonStringLength(text.slice(end, right));
+    if (leftCost > budget && rightCost > budget) break;
+    if (leftCost <= budget) {
+      start = left;
+      budget -= leftCost;
+    }
+    if (rightCost <= budget) {
+      end = right;
+      budget -= rightCost;
+    }
+  }
+  return text.slice(start, end);
+}
+
 function searchExcerpt(blocks: string[], budget: number) {
   if (budget <= 0) return "";
-  // Only clip prose; leave Markdown links, tables and code blocks intact or omit them.
-  const prose = blocks.find((block) => !/[`~[<|]|^(?:\t| {4})/m.test(block));
+  const prose = blocks.find(isClippableProse);
   if (!prose) return "";
-  let end = 0;
-  for (const char of prose) {
-    budget -= jsonStringLength(char);
-    if (budget < 0) break;
-    end += char.length;
-  }
+  const end = fitExcerpt(prose, budget).length;
   return prose.slice(0, WORDS.segment(prose).containing(end)?.index || end).trimEnd();
 }
 
@@ -129,68 +156,83 @@ export function render(attempts: Attempt[], limit: number, maxChars: number, kin
   const header = lines.join("\n");
   const search = kind === "search";
   const emptyMessage = search ? "No search results fit." : "No page text returned.";
-  const emptyFooter = `${SEPARATOR}[${emptyMessage}]`;
-  const omittedFooter = `${SEPARATOR}[Some results or text omitted.]`;
-  const flags = { outcomes, isError: false, omitted: false }; // `false` takes more space than `true` in JSON.
-  const envelope = search ? JSON.stringify({ ...flags, results: [] }).length : JSON.stringify(flags).length + ',"page":'.length;
-  // The same rows and text must fit both the human-readable result and its JSON encoding.
-  let budget = maxChars - Math.max(envelope, header.length + Math.max(omittedFooter.length, emptyFooter.length));
+  const footer = (problem?: string, fields?: RetentionFields) => {
+    if (!fields) return `${SEPARATOR}[${problem ?? "Some results or text omitted."}]`;
+    const hint = "ref" in fields ? `Ref: ${fields.ref}` : "Not retained: size limit.";
+    return `${SEPARATOR}[${problem ?? "Omitted."} ${hint}]`;
+  };
+  const available = (footerChars: number, fields?: RetentionFields) => {
+    const flags = { outcomes, isError: false, omitted: false, ...fields }; // `false` is longer than `true` in JSON.
+    const envelope = search ? JSON.stringify({ ...flags, results: [] }).length : JSON.stringify(flags).length + ',"page":'.length;
+    // The same rows and text must fit both the human-readable result and its JSON encoding.
+    return maxChars - Math.max(envelope, header.length + footerChars);
+  };
   const pages = uniquePages(attempts);
-  let referencePage = !search && offer ? pages[0] : undefined;
-  let referenceBody: ReturnType<typeof splitBody> | undefined;
-  let omitted = pages.length > limit;
-  const rows = [];
-  for (const { body, ...metadata } of pages.slice(0, limit)) {
+  const candidates = pages.slice(0, limit).map(({ body, ...metadata }) => {
+    let parsed: ReturnType<typeof splitBody> | undefined;
     const prefix = SEPARATOR + JSON.stringify(metadata); // The separator also covers JSON array commas.
-    if (prefix.length > budget) {
-      omitted = true;
-      continue;
-    }
-    rows.push({ prefix, metadata, body });
-    budget -= prefix.length;
-  }
-
-  const terms = kind === "fetch" && objective ? [...new Set([...WORDS.segment(objective.toLowerCase())]
-    .filter(({ isWordLike }) => isWordLike).map(({ segment }) => segment))] : [];
-  const retained: Static<typeof fetchPageSchema>[] = [];
-  const output = rows.map(({ prefix, metadata, body }, i) => {
-    const parts = splitBody(body);
-    const { text, omitted: clipped } = body.length
-      ? fitBody(parts.blocks, Math.floor(budget / (rows.length - i)) - TEXT_FIELD_COST, terms, kind)
-      : { text: "", omitted: false };
-    omitted ||= clipped || parts.incomplete;
-    if (referencePage?.url === metadata.url) {
-      if (clipped) referenceBody = parts;
-      else referencePage = undefined; // An incomplete fence alone is not readable omitted text.
-    }
-    retained.push(text ? { ...metadata, text } : metadata);
-    if (!text) return prefix;
-    budget -= TEXT_FIELD_COST + jsonStringLength(text);
-    return prefix + SEPARATOR + text;
+    return { metadata, prefix, hasBody: body.length > 0, parse: () => parsed ??= splitBody(body) };
   });
-  const isError = search ? retained.length === 0 : !retained[0]?.text;
-  const outputProblem = isError && sources.length > 0 ? emptyMessage : undefined;
-  const base = header + output.join("");
-  let text = base + (outputProblem ? emptyFooter : omitted ? omittedFooter : "");
-  const summary = { outcomes, isError, omitted };
-  let structuredContent: Static<typeof searchOutputSchema> | Static<typeof fetchOutputSchema> = search
-    ? { ...summary, results: retained } : { ...summary, page: retained[0] };
+  const terms = !search && objective ? [...new Set([...WORDS.segment(objective.toLowerCase())]
+    .filter(({ isWordLike }) => isWordLike).map(({ segment }) => segment))] : [];
 
-  if (offer && referencePage && omitted) {
-    const { url, source, excerpt, body } = referencePage;
-    const parts = referenceBody ?? splitBody(body);
-    const retention = parts.blocks.length ? offer({ url, source, excerpt, ...parts }) : undefined;
-    if (retention) {
-      const hint = "ref" in retention.fields ? `Ref: ${retention.fields.ref}` : "Not retained: size limit.";
-      const withHint = `${base}${SEPARATOR}[${outputProblem ?? "Omitted."} ${hint}]`;
-      const withFields = { ...structuredContent, ...retention.fields };
-      // Keep the original preview when the extra fields would push it over the limit.
-      if (withHint.length <= maxChars && JSON.stringify(withFields).length <= maxChars) {
-        retention.commit?.();
-        text = withHint;
-        structuredContent = withFields;
+  const select = (budget: number) => {
+    let reference = !search && offer ? candidates[0] : undefined;
+    let omitted = pages.length > limit;
+    const rows = candidates.filter(({ prefix }) => {
+      if (prefix.length > budget) {
+        omitted = true;
+        return false;
       }
-    }
+      budget -= prefix.length;
+      return true;
+    });
+    const retained: Static<typeof fetchPageSchema>[] = [];
+    const output = rows.map((row, i) => {
+      const { prefix, metadata, hasBody, parse } = row;
+      const parts = parse();
+      const { text, omitted: clipped } = hasBody
+        ? fitBody(parts.blocks, Math.floor(budget / (rows.length - i)) - TEXT_FIELD_COST, terms, kind)
+        : { text: "", omitted: false };
+      omitted ||= clipped || parts.incomplete;
+      if (reference === row && !clipped) reference = undefined; // An incomplete fence alone is not readable omitted text.
+      retained.push(text ? { ...metadata, text } : metadata);
+      if (!text) return prefix;
+      budget -= TEXT_FIELD_COST + jsonStringLength(text);
+      return prefix + SEPARATOR + text;
+    });
+    const isError = search ? retained.length === 0 : !retained[0]?.text;
+    const outputProblem = isError && sources.length > 0 ? emptyMessage : undefined;
+    return { base: header + output.join(""), retained, omitted, isError, outputProblem, reference };
+  };
+  const format = ({ base, retained, omitted, isError, outputProblem }: ReturnType<typeof select>, fields?: RetentionFields) => {
+    const text = base + (outputProblem || omitted ? footer(outputProblem, fields) : "");
+    const summary = { outcomes, isError, omitted, ...fields };
+    const structuredContent: Static<typeof searchOutputSchema> | Static<typeof fetchOutputSchema> = search
+      ? { ...summary, results: retained } : { ...summary, page: retained[0] };
+    return { content: [{ type: "text" as const, text }], details: { outcomes, count: retained.length, omitted, outputProblem }, isError, structuredContent };
+  };
+
+  const preview = select(available(Math.max(footer().length, footer(emptyMessage).length)));
+  const normal = format(preview);
+  if (!offer || !preview.omitted || !preview.reference) return normal;
+  const { metadata: { url, source, excerpt }, parse } = preview.reference;
+  const parts = parse();
+  const retention = parts.blocks.length ? offer({ url, source, excerpt, ...parts }) : undefined;
+  if (!retention) return normal;
+
+  const { fields, commit } = retention;
+  const fits = (result: ReturnType<typeof format>) => result.content[0].text.length <= maxChars
+    && JSON.stringify(result.structuredContent).length <= maxChars;
+  let result = format(preview, fields);
+  if (!fits(result)) {
+    if (!("ref" in fields)) return normal;
+    const reserved = select(available(footer(preview.outputProblem, fields).length, fields));
+    // Do not lose the only usable preview to make room for the reference.
+    if (reserved.isError !== preview.isError || !reserved.omitted) return normal;
+    result = format(reserved, fields);
+    if (!fits(result)) return normal;
   }
-  return { content: [{ type: "text" as const, text }], details: { outcomes, count: retained.length, omitted, outputProblem }, isError, structuredContent };
+  commit?.();
+  return result;
 }
