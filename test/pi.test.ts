@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fauxAssistantMessage, fauxToolCall, getCurrentTools } from "@earendil-works/pi-ai";
 import { createCodemodeExtension, createToolSearchExtension } from "@earendil-works/pi-coding-agent";
 import { StreamableHttpTransport } from "@earendil-works/pi-mcp";
-import { BACKENDS } from "../src/providers.ts";
+import { BACKENDS, textOf } from "../src/providers.ts";
 import { piSession } from "./pi-session.ts";
 
 test("Pi registers scoped backends and gives a model without web search only the two unified tools", { timeout: 5000 }, async (t) => {
@@ -107,6 +108,110 @@ test("Pi registers scoped backends and gives a model without web search only the
   assert.deepEqual(cancelled, [hangingId]);
   assert.equal(requestSignal?.aborted, false); // Pi 1.7 ends the MCP wait, not the in-flight HTTP POST.
   assert.equal(posts.length, 3); // No fallback after a user abort.
+});
+
+test("Pi codemode gets bounded web data without adding nested results to the model or session", { timeout: 10_000 }, async (t) => {
+  const url = "https://example.org/pi";
+  const large = "https://example.org/large";
+  const unreturned = /"structuredContent":|NESTED_EXCERPT|NESTED_PAGE_TEXT|OMITTED_PAGE_TEXT|RAW_MCP_DUPLICATE|RAW_TRANSPORT_TAIL|UNSELECTED_FULL_TEXT/;
+  const pending = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<number>();
+  const cancelled = Promise.withResolvers<number>();
+  t.after(() => pending.resolve());
+  const calls: string[] = [];
+  const { session, faux } = await piSession(t, ({ name }) => {
+    const backend = name === BACKENDS.exa.server ? BACKENDS.exa : BACKENDS.parallel;
+    return new StreamableHttpTransport({ url: backend.url, fetch: async (_url, options) => {
+      const { id, method, params } = JSON.parse(String(options?.body));
+      const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
+      if (method === "initialize") return reply({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name, version: "1" } });
+      if (method === "tools/list") return reply({ tools: [backend.search, backend.fetch].map((name) => ({ name, inputSchema: { type: "object" } })) });
+      if (method === "notifications/cancelled") cancelled.resolve(params.requestId);
+      if (method !== "tools/call") return new Response(null, { status: 202 });
+
+      calls.push(params.name);
+      if (params.arguments.query === "cancel script") {
+        started.resolve(id);
+        await pending.promise;
+      }
+      if (params.name === BACKENDS.parallel.search) {
+        return new Response("RAW_TRANSPORT_ERROR" + "x".repeat(2000) + "RAW_TRANSPORT_TAIL", { status: 503 });
+      }
+      let results: unknown[];
+      if (backend === BACKENDS.exa) {
+        const { query } = params.arguments;
+        const excerpt = query === "direct" ? "DIRECT_EXCERPT" : "NESTED_EXCERPT";
+        results = query === "no hits" ? [] : [{ url, title: "Pi", publishedDate: "2026-12-01", highlights: [excerpt] }];
+      } else {
+        results = params.arguments.urls[0] === large
+          ? [{ url: large, full_content: "```md\n" + "OMITTED_PAGE_TEXT\n".repeat(300) + "```" }]
+          : [{ url, excerpts: ["Visible heading\nNESTED_PAGE_TEXT"], full_content: "UNSELECTED_FULL_TEXT" }];
+      }
+      return reply({ structuredContent: { results }, content: [{ type: "text", text: "RAW_MCP_DUPLICATE" }] });
+    } });
+  }, createCodemodeExtension(), { tools: ["codemode", "web_search", "web_fetch"], persistSession: true });
+
+  faux.setResponses([
+    (context) => {
+      const tools = getCurrentTools(context.messages);
+      assert.deepEqual(tools.map(({ name }) => name).sort(), ["codemode", "web_fetch", "web_search"]);
+      assert.match(tools.find(({ name }) => name === "web_search")!.description, /results/);
+      assert.match(tools.find(({ name }) => name === "web_fetch")!.description, /page/);
+      return fauxAssistantMessage(fauxToolCall("web_search", { query: "direct" }));
+    },
+    fauxAssistantMessage(fauxToolCall("codemode", { code: `
+      const search = await tools.web_search({ query: "Pi", provider: "all" });
+      const { url, title, source, publishedAt, author } = search.results[0];
+      const page = await tools.web_fetch({ url, objective: "heading", maxChars: 512 });
+      const empty = await tools.web_search({ query: "no hits", provider: "exa" });
+      const missing = await tools.web_fetch({ url: ${JSON.stringify(large)}, provider: "parallel", maxChars: 256 });
+      return {
+        link: { url, title, source, publishedAt, author },
+        partial: { isError: search.isError, outcomes: search.outcomes },
+        page: { url: page.page.url, source: page.page.source, excerpt: page.page.excerpt, heading: page.page.text.split("\\n")[0] },
+        empty,
+        missing,
+      };
+    ` })),
+    (context) => {
+      const results = context.messages.filter((message) => message.role === "toolResult");
+      assert.deepEqual(results.map(({ toolName }) => toolName), ["web_search", "codemode"]);
+      assert.ok(results.every(({ isError }) => !isError));
+      assert.match(textOf(results[0].content), /DIRECT_EXCERPT/);
+      assert.match(textOf(results[1].content), /^Script completed/);
+      assert.deepEqual(JSON.parse(textOf(results[1].content).trim().split("\n").at(-1)!), {
+        link: { url, title: "Pi", source: "exa", publishedAt: "2026-12-01" },
+        partial: { isError: false, outcomes: [{ provider: "exa" }, { provider: "parallel", error: "MCP request failed (HTTP 503)" }] },
+        page: { url, source: "parallel", excerpt: true, heading: "Visible heading" },
+        empty: { results: [], isError: true, omitted: false, outcomes: [{ provider: "exa", error: "empty result" }] },
+        missing: { page: { url: large, source: "parallel" }, isError: true, omitted: true, outcomes: [{ provider: "parallel" }] },
+      });
+      assert.equal(JSON.stringify(results).match(unreturned)?.[0], undefined);
+      return fauxAssistantMessage("Done");
+    },
+  ]);
+  await session.prompt("Use the Web tools directly and from a script");
+  const last = session.messages.at(-1);
+  assert.ok(last?.role === "assistant");
+  assert.equal(textOf(last.content), "Done");
+  assert.deepEqual(calls.toSorted(), ["web_fetch", "web_fetch", "web_search", "web_search_exa", "web_search_exa", "web_search_exa"]);
+  assert.ok(session.sessionFile);
+  const history = readFileSync(session.sessionFile, "utf8");
+  assert.equal(history.match(/DIRECT_EXCERPT/g)?.length, 1);
+  assert.ok(history.includes("Visible heading"));
+  assert.ok(history.includes('"nestedCalls":'));
+  // Pi keeps a bounded error preview in the nested-call record, not the raw MCP result.
+  assert.ok(history.includes('"error":"MCP HTTP request failed with status 503: RAW_TRANSPORT_ERROR'));
+  assert.equal(history.match(unreturned)?.[0], undefined);
+
+  faux.setResponses([fauxAssistantMessage(fauxToolCall("codemode", { code: `return await tools.web_search({ query: "cancel script" });` }))]);
+  const prompt = session.prompt("Cancel a pending search from codemode");
+  const id = await Promise.race([started.promise, prompt.then(() => assert.fail("MCP request did not start"))]);
+  await session.abort();
+  await prompt;
+  assert.equal(await cancelled.promise, id);
+  assert.equal(calls.length, 7); // No fallback after a script is cancelled.
+  assert.equal(session.messages.filter((message) => message.role === "toolResult").at(-1)?.isError, true);
 });
 
 test("Pi's denylist keeps the default tools and only the unified Web entry points active", { timeout: 5000 }, async (t) => {

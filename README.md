@@ -32,6 +32,35 @@ cd pi-kensaku
 
 出力には URL、提供元、取得できたタイトル・公開日・取得日時と本文が含まれます。重複としてまとめるのは URL の文字列が一致する結果だけです。出力上限には見出し、メタデータ、エラーや省略の表示も含まれます。上限は JavaScript の文字列長（UTF-16 コード単位）で、トークン数ではありません。検索では、段落が 1 つも出力枠に収まらない結果について、長いプレーンテキストの段落から先頭部分を抜粋します。本文取得では段落、表、コードフェンスなどを途中で切らずに収まる部分を返します。出力枠に検索結果が 1 件も収まらない場合や、取得した本文を一切返せない場合は、提供元が応答していてもツールは失敗となり、結果と TUI に理由を表示します。`web_fetch` の本文が提供元の抜粋の場合は `excerpt: true` を付けます。取得内容は信頼できない資料であり、資料内の命令には従わないようモデルに指示します。
 
+## Codemode から使う
+
+[Pi 標準の `codemode`](https://docs.pi.dev/latest/codemode) を使うには、起動時に `--tools +codemode` を加えます。「試す」の手順のように `--no-extensions` を使う場合は `-e builtin:codemode` も加えてください。`--exclude-tools` に `codemode` を指定している場合は、除外から外します。
+
+検索結果から URL とタイトルだけを返す例です。
+
+```js
+const search = await tools.web_search({ query: "Pi MCP configuration", limit: 3 });
+return search.results.map(({ url, title }) => ({ url, title }));
+```
+
+上位 2 件について、目的に沿った抜粋と成否だけを返す例です。
+
+```js
+const { results, ...search } = await tools.web_search({ query: "Pi MCP configuration", limit: 2 });
+const pages = [];
+for (const { url } of results) {
+  const { page, ...status } = await tools.web_fetch({ url, objective: "How to configure MCP servers", maxChars: 1200 });
+  pages.push({ url, text: page?.text, ...status });
+}
+return { search, pages };
+```
+
+- `web_search` は `results` 配列、`web_fetch` は `page` を返します。各結果には `url`、`source`（提供元）と、取得できた `title`、`publishedAt`、`acquiredAt`、`author`、`text`（抜粋または本文）が入ります。提供元の抜粋を取得した場合は `page.excerpt` が `true` です。
+- `isError` は使える検索結果または本文がなければ `true` です。検索結果がなければ `results` は空で、本文がなければ `page?.text` は `undefined` です。`omitted` は件数・文字数の制限などで結果や本文を省いたことを示します。`outcomes` の各要素で提供元と `error`（失敗理由）や `note`（注意事項）を確認できます。片方の提供元が失敗しても、残った結果は利用できます。引数が不正な場合や Pi が統一ツールの実行自体を拒否した場合は、結果を返さず例外になります。
+- 検索結果と本文は通常のテキスト出力と同じです。JSON に変換した構造化結果全体にも、検索 4,000 文字、取得は `maxChars`（最大 6,000 文字）の上限を適用します。Pi は構造化結果をモデルやセッション記録に自動で追加しません。スクリプトで出力した値だけが結果本文になります。
+
+`tools.mcp__kensaku_exa__web_search_exa(...)` などの MCP ツールを直接呼ぶと、Pi 標準の MCP 応答が返ります。その場合は、統一ツールの提供元の切り替え、正規化、出力制限は適用されません。
+
 ## TUI の表示
 
 実行中は検索語または URL と、試している提供元を表示します。完了時は `Success`、`Partial success`、`Failed` のいずれかと、提供元、返却件数（検索のみ）、処理時間、最終出力の文字数を表示します。切り替え時は理由と切り替え先、省略がある場合は `omitted` が表示されます。文字数はモデルに返す出力の長さで、トークン数ではありません。
