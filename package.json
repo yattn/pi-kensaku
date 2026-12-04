@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": ["./src/index.ts"],
+    "skills": ["./skills/kensaku-github-research"]
   },
   "scripts": {
     "check": "tsc --noEmit",
