@@ -115,6 +115,18 @@ Pi のツール出力の展開キー（既定は `Ctrl+O`）で、文字数制�
 
 `codemode` や `tool_search` を他の用途で使う場合は、除外リストから外して併用できます。その場合、統一ツールだけでなく `kensaku_*` の MCP ツールにもモデルから間接的にアクセスできます。Pi 1.7.0 では、MCP ツールを統一ツールの呼び出しだけに限定する設定はありません。`codemode` と `tool_search` を両方除外すると、Pi が MCP ツールに到達できないと警告することがありますが、統一ツールからは呼び出せます。
 
+## GitHub を調べる
+
+[パッケージとして追加](#通常環境に組み込む)すると、Pi が `kensaku-github-research` Skill を認識します。GitHub のコード、Issue、PR、リリースなどを調べるときに、モデルが必要に応じて読み込みます。明示的に使うには次のように指定します。
+
+```text
+/skill:kensaku-github-research cli/cli の v2.106.0 リリースの公開日と出典 URL を確認してください。
+```
+
+「試す」の手順で Skill も読み込むには、起動オプションに `--skill ./skills/kensaku-github-research` を加えてください。
+
+この Skill は読み取り専用の手順を案内します。ローカルのコードは `git`・`read`・ファイル検索を優先し、GitHub 上の情報は `gh` で確認します。`git` がなくても手元のファイルは読めますが、ローカルの履歴は確認できません。`gh` が使えないか認証が足りない場合は、手元の情報と、利用可能な `git` や `web_search`・`web_fetch` で確認できる公開情報に限って調べます。公開と確認できない情報は外部の検索・取得サービスに送りません。
+
 ## 利用条件と設定
 
 - 既定では [Exa](https://exa.ai/docs/get-started/exa-mcp) と [Parallel](https://docs.parallel.ai/integrations/mcp/quickstart) に API キーなしで接続します。匿名利用には各サービスの上限があり、Exa は IPv4 の直接接続を要求します。検索語、取得先 URL、目的は選ばれたサービスに送られるため、秘密情報を含めないでください。
