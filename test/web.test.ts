@@ -45,6 +45,9 @@ test("routes the actual tool arguments, including a PDF with a query string", as
     [toolName("parallel", "fetch"), { urls: ["https://example.org/paper.PDF?dl=1#page=1"], full_content: false }],
   ]);
   assert.match(textOf(search.content), /2026-11-27.*Author/);
+  assert.ok("results" in search.structuredContent);
+  assert.equal(search.structuredContent.results[0].text, "Excerpt");
+  assert.equal(search.structuredContent.omitted, false);
   assert.match(textOf(fetch.content), /Remote page content/);
   assert.match(textOf(pdf.content), /"excerpt":true[\s\S]*A PDF excerpt/);
 });
@@ -86,20 +89,29 @@ test("all dispatches both providers in parallel, uses structuredContent first, a
   }
 });
 
-test("applies the search count and complete output budget", async () => {
-  const pages = Array.from({ length: 6 }, (_, i) => exaHit(`https://example.org/${i}`, `Summary ${i}\n\n${"長い段落🙂".repeat(1000)}`));
-  const result = await createWebTools().execute(query, async (name) => response(name, wrap(pages.join("\n\n---\n\n"))));
-  const output = textOf(result.content);
-  assert.equal(output.match(/"url":/g)?.length, 5);
-  assert.ok(output.length <= 4000);
-  assert.match(output, /Some results or text omitted/);
-  assert.doesNotMatch(output, /example.org\/5/);
-  assert.equal(result.details.count, 5);
-  assert.equal(result.details.omitted, true);
-  assert.ok("results" in result.structuredContent);
-  assert.equal(result.structuredContent.results.length, 5);
-  assert.equal(result.structuredContent.omitted, true);
-  assert.ok(JSON.stringify(result.structuredContent).length <= 4000);
+test("keeps search ranks and counts within per-hit and complete output budgets", async () => {
+  const urls = Array.from({ length: 21 }, (_, i) => `https://example.org/${i}`);
+  const raw = wrap(urls.map((url, i) => exaHit(url, `Summary ${i}. ${"長い段落🙂".repeat(100)}`)).join("\n\n---\n\n"));
+  const web = createWebTools();
+  for (const limit of [1, 3, undefined, 20]) {
+    const count = limit ?? 5;
+    const result = await web.execute({ ...query, limit }, async (name) => response(name, raw));
+    const output = textOf(result.content);
+    assert.equal(result.isError, false);
+    assert.equal(result.details.count, count);
+    assert.equal(result.details.omitted, true);
+    assert.ok(output.length <= 4000);
+    assert.match(output, /Some results or text omitted/);
+    assert.ok("results" in result.structuredContent);
+    assert.equal(result.structuredContent.omitted, true);
+    assert.ok(JSON.stringify(result.structuredContent).length <= 4000);
+    assert.deepEqual(result.structuredContent.results.map(({ url }) => url), urls.slice(0, count));
+    for (const [i, { text, ...metadata }] of result.structuredContent.results.entries()) {
+      assert.ok(text && text.startsWith(`Summary ${i}.`) && text.isWellFormed());
+      assert.ok(JSON.stringify(text).length - 2 <= 500);
+      assert.ok(output.includes(text) && output.includes(JSON.stringify(metadata)));
+    }
+  }
 });
 
 test("reports failure when no search results fit, without retrying a successful provider response", async (t) => {
@@ -122,11 +134,11 @@ test("reports failure when no search results fit, without retrying a successful 
   assert.equal(result.structuredContent.omitted, true);
 });
 
-test("keeps useful excerpts from long single-paragraph search results within the output limit", async () => {
+test("keeps useful search excerpts when no paragraph fits whole", async () => {
   const english = "Pi delegates MCP transport and authentication to the host. ";
   const japanese = "検索結果の出典を確認できます。🙂";
   const hits = [
-    exaHit("https://example.org/en", english.repeat(500)),
+    exaHit("https://example.org/en", ["Boilerplate passage. ".repeat(50), english.repeat(500)].join("\n\n")),
     exaHit("https://example.org/ja", japanese.repeat(500)),
   ];
   const result = await createWebTools().execute(query, async (name) => response(name, wrap(hits.join("\n\n---\n\n"))));
@@ -134,9 +146,44 @@ test("keeps useful excerpts from long single-paragraph search results within the
   assert.equal(result.isError, false);
   assert.ok(output.includes(english.trim()));
   assert.ok(output.includes(japanese));
+  assert.doesNotMatch(output, /Boilerplate passage/);
   assert.match(output, /Some results or text omitted/);
   assert.ok(output.length <= 4000);
   assert.ok(output.isWellFormed());
+});
+
+test("search uses the objective or query to keep relevant later paragraphs in their original order", async () => {
+  const navigation = "Navigation menu. ".repeat(27).trimEnd();
+  const runtime = "Node.js 24 is the supported runtime.";
+  const workspace = "The workspace runtime must be selected before opening a project.";
+  const raw = wrap(exaHit("https://example.org/runtime", [navigation, runtime, workspace].join("\n\n")));
+  for (const request of [{ ...query, query: "workspace runtime" }, { ...query, query: "navigation", objective: "workspace runtime" }]) {
+    const search = await createWebTools().execute(request, async (name) => response(name, raw));
+    assert.ok("results" in search.structuredContent);
+    assert.equal(search.structuredContent.results[0].text, `${runtime}\n\n${workspace}`);
+    assert.equal(search.structuredContent.omitted, true);
+    assert.doesNotMatch(textOf(search.content), /Navigation menu/);
+  }
+});
+
+test("search keeps Markdown and links whole when the excerpt fits, and omits oversized blocks", async () => {
+  const complete = ["```sh\ncommand 1\n\ncommand 2\n```", "| A | B |\n| --- | --- |\n| 1 | 2 |", "See [details](https://example.org/help)."].join("\n\n");
+  const bodies = [
+    complete,
+    "```sh\n" + "line of code\n".repeat(50) + "```",
+    "| A | B |\n| --- | --- |\n" + "| first | second |\n".repeat(30),
+    `See [details][doc].\n\n[doc]: https://example.org/${"x".repeat(550)}`,
+    `See https://example.org/${"x".repeat(550)}`,
+  ];
+  const raw = wrap(bodies.map((body, i) => exaHit(`https://example.org/${i}`, body)).join("\n\n---\n\n"));
+  const search = await createWebTools().execute(query, async (name) => response(name, raw));
+  assert.equal(search.isError, false);
+  assert.ok("results" in search.structuredContent);
+  assert.deepEqual(search.structuredContent.results.map(({ text }) => text), [complete, undefined, undefined, undefined, undefined]);
+  assert.equal(search.structuredContent.omitted, true);
+  const output = textOf(search.content);
+  assert.ok(output.includes(complete));
+  assert.doesNotMatch(output, /line of code|first \| second|\[doc\]|https:\/\/example\.org\/x/);
 });
 
 test("counts JSON escaping for both search excerpts and fetched blocks", async () => {
@@ -150,6 +197,7 @@ test("counts JSON escaping for both search excerpts and fetched blocks", async (
   assert.ok(excerpt && excerpt.isWellFormed() && excerpt.length < paragraph.length && paragraph.startsWith(excerpt));
   assert.ok(textOf(search.content).includes(excerpt));
   assert.equal(search.structuredContent.omitted, true);
+  assert.ok(JSON.stringify(excerpt).length - 2 <= 500);
   assert.ok(JSON.stringify(search.structuredContent).length <= 4000);
 
   const body = `First paragraph.\n\n${escaped.repeat(15)}`;

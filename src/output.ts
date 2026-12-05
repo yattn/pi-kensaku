@@ -32,6 +32,7 @@ export const fetchOutputSchema = Type.Object({
   retentionError: Type.Optional(Type.Literal("size_limit")),
 });
 
+const SEARCH_EXCERPT_CHARS = 500;
 const SEPARATOR = "\n\n";
 const TEXT_FIELD_COST = ',"text":""'.length;
 const WORDS = new Intl.Segmenter(undefined, { granularity: "word" });
@@ -112,7 +113,7 @@ export function fitExcerpt(text: string, budget: number, start = 0, end = start)
 
 function searchExcerpt(blocks: string[], budget: number) {
   if (budget <= 0) return "";
-  const prose = blocks.find(isClippableProse);
+  const prose = blocks.find((text) => isClippableProse(text) && !/:\/\/|\bwww\./i.test(text));
   if (!prose) return "";
   const end = fitExcerpt(prose, budget).length;
   return prose.slice(0, WORDS.segment(prose).containing(end)?.index || end).trimEnd();
@@ -124,6 +125,7 @@ function splitBody(body: string[]) {
 }
 
 function fitBody(blocks: string[], budget: number, terms: string[], kind: Operation) {
+  if (kind === "search") budget = Math.min(budget, SEARCH_EXCERPT_CHARS);
   const whole = blocks.join(SEPARATOR);
   if (whole.length <= budget && jsonStringLength(whole) <= budget) return { text: whole, omitted: false };
 
@@ -140,11 +142,11 @@ function fitBody(blocks: string[], budget: number, terms: string[], kind: Operat
     kept.push(candidate);
     budget -= cost;
   }
-  if (kind === "search" && kept.length === 0) return { text: searchExcerpt(blocks, budget), omitted: true };
+  if (kind === "search" && kept.length === 0) return { text: searchExcerpt(candidates.map(({ text }) => text), budget), omitted: true };
   return { text: kept.sort((a, b) => a.index - b.index).map(({ text }) => text).join(SEPARATOR), omitted: true };
 }
 
-export function render(attempts: Attempt[], limit: number, maxChars: number, kind: Operation, objective?: string, offer?: OfferRetention) {
+export function render(attempts: Attempt[], limit: number, maxChars: number, kind: Operation, focus?: string, offer?: OfferRetention) {
   const sources = attempts.flatMap((result) => "pages" in result ? [result.provider] : []);
   const outcomes = attempts.map((result) => "error" in result
     ? { provider: result.provider, error: result.error }
@@ -173,7 +175,7 @@ export function render(attempts: Attempt[], limit: number, maxChars: number, kin
     const prefix = SEPARATOR + JSON.stringify(metadata); // The separator also covers JSON array commas.
     return { metadata, prefix, hasBody: body.length > 0, parse: () => parsed ??= splitBody(body) };
   });
-  const terms = !search && objective ? [...new Set([...WORDS.segment(objective.toLowerCase())]
+  const terms = focus ? [...new Set([...WORDS.segment(focus.toLowerCase())]
     .filter(({ isWordLike }) => isWordLike).map(({ segment }) => segment))] : [];
 
   const select = (budget: number) => {
