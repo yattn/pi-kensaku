@@ -118,7 +118,8 @@ export function createWebTools() {
         }
         results.push(fallback);
       }
-      return render(results, limit, maxChars, request.kind, request.objective, offerRetention);
+      const focus = request.objective ?? (request.kind === "search" ? request.query : undefined);
+      return render(results, limit, maxChars, request.kind, focus, offerRetention);
     },
   };
 }
