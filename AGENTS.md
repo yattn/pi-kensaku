@@ -15,9 +15,12 @@ Node.js は `mise.toml` のバージョンを使います。
 mise exec -- npm ci --ignore-scripts
 mise exec -- npm run check
 mise exec -- npm test
+mise exec -- npm run test:oracles
 ```
 
 `npm test` は外部サービスへ接続しません。Pi SDK を使う統合テストでは、モデルの応答と MCP の HTTP 応答をテスト用データに置き換え、設定ディレクトリを分離します。CI も同じ型検査とテストを実行します。
+
+`npm run test:oracles` は TanStack Oracles で `all` の検索結果を検証します。同じ URL が複数回現れる入力を生成し、各 URL の最上位の順位から求めた期待値と比較します。同順位は Exa を優先し、重複を除いてから件数を制限します。外部通信はありません。失敗時はログのシードとパスで再現できます。
 
 公式 MCP の応答を確認するときだけ、確認する提供元を明示して実行します。各コマンドは選んだ提供元で、匿名の検索と本文取得をそれぞれ 1 回実行します。
 
